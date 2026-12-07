@@ -1,0 +1,594 @@
+diff --git a/ggml/src/ggml-cuda/convert.cu b/ggml/src/ggml-cuda/convert.cu
+index 4d8bb79..b8a9d90 100644
+--- a/ggml/src/ggml-cuda/convert.cu
++++ b/ggml/src/ggml-cuda/convert.cu
+@@ -118,6 +118,37 @@ static __global__ void dequantize_block_q4_0(const void * __restrict__ vx, dst_t
+     }
+ }
+ 
++// rows of ne00 elements (multiple of QK4_0): block (x, y) converts part y (256 elements) of row rows[x] (row 0 for x == n_rows, skip < 0)
++static __global__ void dequantize_block_q4_0_f16_rows(
++        const void * __restrict__ vx, half * __restrict__ yy,
++        const int64_t ne00, const int32_t * __restrict__ rows, const int64_t n_rows) {
++    const int64_t i01 = blockIdx.x < n_rows ? rows[blockIdx.x] : 0;
++    if (i01 < 0) {
++        return;
++    }
++
++    const int64_t tid = threadIdx.x;
++    const int64_t il  = tid / 8;
++    const int64_t ir  = tid % 8;
++    const int64_t nb32_row = ne00 / QK4_0;
++    const int64_t ib_local = 8 * (int64_t) blockIdx.y + ir;
++    if (ib_local >= nb32_row) {
++        return;
++    }
++
++    const block_q4_0 * x = (const block_q4_0 *) vx + i01 * nb32_row + ib_local;
++    half2 * y2 = (half2 *) (yy + i01 * ne00 + 32 * ib_local + 4 * il);
++
++    const float d  = __half2float(x->d);
++    const float dm = -8.0f * d;
++    const uint8_t * q = x->qs + 4 * il;
++
++    y2[0] = make_half2(d * (q[0] & 0xF) + dm, d * (q[1] & 0xF) + dm);
++    y2[1] = make_half2(d * (q[2] & 0xF) + dm, d * (q[3] & 0xF) + dm);
++    y2[8] = make_half2(d * (q[0] >>  4) + dm, d * (q[1] >>  4) + dm);
++    y2[9] = make_half2(d * (q[2] >>  4) + dm, d * (q[3] >>  4) + dm);
++}
++
+ template<typename dst_t>
+ static __global__ void dequantize_block_q4_1(const void * __restrict__ vx, dst_t * __restrict__ yy, int nb32) {
+ 
+@@ -324,6 +355,18 @@ static void dequantize_row_q4_0_cuda(const void * vx, dst_t * y, const int64_t k
+     dequantize_block_q4_0<<<nb, 32, 0, stream>>>(vx, y, nb32);
+ }
+ 
++static void dequantize_block_q4_0_f16_rows_cuda(const void * vx, half * y, const int64_t ne00, const int64_t ne01,
++        const int32_t * rows, const int64_t n_rows, cudaStream_t stream) {
++    const int64_t nparts     = (ne00 + 255) / 256;
++    const int64_t nparts_all = (ne00 * ne01 + 255) / 256;
++    if ((n_rows + 1) * nparts >= nparts_all || nparts > 65535 || ne00 % QK4_0 != 0) {
++        dequantize_row_q4_0_cuda(vx, y, ne00 * ne01, stream);
++        return;
++    }
++    const dim3 num_blocks((unsigned int) (n_rows + 1), (unsigned int) nparts, 1);
++    dequantize_block_q4_0_f16_rows<<<num_blocks, 32, 0, stream>>>(vx, y, ne00, rows, n_rows);
++}
++
+ template<typename dst_t>
+ static void dequantize_row_q4_1_cuda(const void * vx, dst_t * y, const int64_t k, cudaStream_t stream) {
+     const int nb32 = k / 32;
+@@ -707,6 +750,9 @@ to_fp16_rows_cuda_t ggml_get_to_fp16_rows_cuda(ggml_type type) {
+     if (type == GGML_TYPE_Q8_0 && fp16_available(ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) {
+         return dequantize_block_q8_0_f16_rows_cuda;
+     }
++    if (type == GGML_TYPE_Q4_0) {
++        return dequantize_block_q4_0_f16_rows_cuda;
++    }
+     return nullptr;
+ }
+ 
+diff --git a/ggml/src/ggml-cuda/fattn-common.cuh b/ggml/src/ggml-cuda/fattn-common.cuh
+index b54802f..906c684 100644
+--- a/ggml/src/ggml-cuda/fattn-common.cuh
++++ b/ggml/src/ggml-cuda/fattn-common.cuh
+@@ -1366,6 +1366,31 @@ void launch_fattn(
+     size_t nb22 = V->nb[2];
+     size_t nb23 = V->nb[3];
+ 
++    const int ntiles_x     = ((Q->ne[1] + ncols1 - 1) / ncols1);
++    const int gqa_ratio    = Q->ne[2] / K->ne[2];
++    const int ntiles_z_gqa = ((gqa_ratio + ncols2 - 1) / ncols2);
++    const int ntiles_dst   = ntiles_x * ntiles_z_gqa * K->ne[2] * Q->ne[3];
++
++    // sparse: a query tile of ncols1 queries shares one index list, the union of the queries' visible columns.
++    // Run compaction before KV dequantization so quantized KV only converts the selected rows when sparse.
++    int32_t n_kv_max = 0;
++    size_t  n_sparse_rows = 0;
++    if (use_sparse) {
++        GGML_ASSERT(mask != nullptr);
++        const int32_t n_kv_max_query = ggml_get_op_params_i32(KQV, 4);
++        GGML_ASSERT(n_kv_max_query > 0);
++        n_kv_max = std::min<int64_t>(K->ne[1], int64_t(ncols1)*n_kv_max_query);
++
++        const size_t n_lists = size_t(ntiles_x) * mask->ne[3];
++        n_sparse_rows = size_t(n_kv_max) * n_lists;
++
++        KV_max.alloc(n_sparse_rows + n_lists);
++        ggml_cuda_flash_attn_ext_compact_mask(mask, KV_max.ptr, KV_max.ptr + n_sparse_rows, Q->ne[1], ncols1, n_kv_max, main_stream);
++    }
++
++    const int32_t * convert_rows_ptr = kv_rows ? (const int32_t *) kv_rows->data : (use_sparse ? KV_max.ptr : nullptr);
++    const int64_t   convert_n_rows   = kv_rows ? ggml_nelements(kv_rows) : (int64_t) n_sparse_rows;
++
+     if (need_f16_K && K->type != GGML_TYPE_F16) {
+         const size_t bs = ggml_blck_size(K->type);
+         const size_t ts = ggml_type_size(K->type);
+@@ -1373,12 +1398,12 @@ void launch_fattn(
+         GGML_ASSERT(f16_extra.K != 0);
+         half * K_f16 = (half *) f16_extra.K;
+         if (ggml_is_contiguously_allocated(K)) {
+-            // with kv_rows the kernel reads only the listed rows and row 0 (for padding), so convert only those
+-            const to_fp16_rows_cuda_t to_fp16_rows = kv_rows && nb12*bs == K->ne[0]*ts && nb11 == K->ne[2]*nb12 ?
++            // with kv_rows or use_sparse the kernel reads only the listed rows and row 0 (for padding), so convert only those
++            const to_fp16_rows_cuda_t to_fp16_rows = convert_rows_ptr && K->ne[3] == 1 && nb12*bs == K->ne[0]*ts && nb11 == K->ne[2]*nb12 ?
+                 ggml_get_to_fp16_rows_cuda(K->type) : nullptr;
+             if (to_fp16_rows) {
+                 to_fp16_rows(K_data, K_f16, K->ne[0]*K->ne[2], K->ne[1],
+-                    (const int32_t *) kv_rows->data, ggml_nelements(kv_rows), main_stream);
++                    convert_rows_ptr, convert_n_rows, main_stream);
+             } else {
+                 to_fp16_cuda_t to_fp16 = ggml_get_to_fp16_cuda(K->type);
+                 to_fp16(K_data, K_f16, ggml_nelements(K), main_stream);
+@@ -1415,11 +1440,11 @@ void launch_fattn(
+             GGML_ASSERT(f16_extra.V != 0);
+             half * V_f16 = (half *) f16_extra.V;
+             if (ggml_is_contiguously_allocated(V)) {
+-                const to_fp16_rows_cuda_t to_fp16_rows = kv_rows && nb22*bs == V->ne[0]*ts && nb21 == V->ne[2]*nb22 ?
++                const to_fp16_rows_cuda_t to_fp16_rows = convert_rows_ptr && V->ne[3] == 1 && nb22*bs == V->ne[0]*ts && nb21 == V->ne[2]*nb22 ?
+                     ggml_get_to_fp16_rows_cuda(V->type) : nullptr;
+                 if (to_fp16_rows) {
+                     to_fp16_rows(V_data, V_f16, V->ne[0]*V->ne[2], V->ne[1],
+-                        (const int32_t *) kv_rows->data, ggml_nelements(kv_rows), main_stream);
++                        convert_rows_ptr, convert_n_rows, main_stream);
+                 } else {
+                     to_fp16_cuda_t to_fp16 = ggml_get_to_fp16_cuda(V->type);
+                     to_fp16(V_data, V_f16, ggml_nelements(V), main_stream);
+@@ -1453,25 +1478,6 @@ void launch_fattn(
+     GGML_ASSERT(nb22 % sizeof(T_V_stride) == 0);
+     GGML_ASSERT(nb23 % sizeof(T_V_stride) == 0);
+ 
+-    const int ntiles_x     = ((Q->ne[1] + ncols1 - 1) / ncols1);
+-    const int gqa_ratio    = Q->ne[2] / K->ne[2];
+-    const int ntiles_z_gqa = ((gqa_ratio + ncols2 - 1) / ncols2);
+-    const int ntiles_dst   = ntiles_x * ntiles_z_gqa * K->ne[2] * Q->ne[3];
+-
+-    // sparse: a query tile of ncols1 queries shares one index list, the union of the queries' visible columns
+-    int32_t n_kv_max = 0;
+-    if (use_sparse) {
+-        GGML_ASSERT(mask != nullptr);
+-        const int32_t n_kv_max_query = ggml_get_op_params_i32(KQV, 4);
+-        GGML_ASSERT(n_kv_max_query > 0);
+-        n_kv_max = std::min<int64_t>(K->ne[1], int64_t(ncols1)*n_kv_max_query);
+-
+-        const size_t n_lists = size_t(ntiles_x) * mask->ne[3];
+-
+-        KV_max.alloc(size_t(n_kv_max)*n_lists + n_lists);
+-        ggml_cuda_flash_attn_ext_compact_mask(mask, KV_max.ptr, KV_max.ptr + size_t(n_kv_max)*n_lists, Q->ne[1], ncols1, n_kv_max, main_stream);
+-    }
+-
+     // Optional optimization where the mask is scanned to determine whether part of the calculation can be skipped.
+     // Only worth the overhead if there is at lease one FATTN_KQ_STRIDE x FATTN_KQ_STRIDE square to be skipped or
+     //     multiple sequences of possibly different lengths, or kv_rows lists that end with padding.
+diff --git a/ggml/src/ggml-cuda/fattn-tile.cuh b/ggml/src/ggml-cuda/fattn-tile.cuh
+index 83eb95e..966c9f0 100644
+--- a/ggml/src/ggml-cuda/fattn-tile.cuh
++++ b/ggml/src/ggml-cuda/fattn-tile.cuh
+@@ -373,17 +373,21 @@ static constexpr __device__ int ggml_cuda_fattn_tile_get_nbatch_K(const int DKQ,
+     return (ggml_cuda_fattn_tile_get_config(DKQ, DV, ncols) >> 23) & ((1 << 9) - 1);
+ }
+ 
+-#ifdef GGML_USE_HIP
+ // The sparse launch pins ncols1 == 1, so the ncols2 parameter is the total number of Q columns per block.
+ static constexpr bool ggml_cuda_flash_attn_ext_tile_may_use_sparse(
+         const int DKQ, const int DV, const int ncols2, const bool use_logit_softcap) {
++#ifdef GGML_USE_HIP
+     return DKQ > 64 && ncols2 > 1 && !use_logit_softcap &&
+            ggml_cuda_fattn_tile_get_config_amd(DKQ, DV, ncols2) != 0 &&
+            ggml_cuda_fattn_tile_get_config_amd_rdna(DKQ, DV, ncols2) != 0;
++#else
++    return DKQ > 64 && ncols2 > 1 && !use_logit_softcap &&
++           ggml_cuda_fattn_tile_get_config_nvidia_fp16(DKQ, DV, ncols2) != 0 &&
++           ggml_cuda_fattn_tile_get_config_nvidia_fp32(DKQ, DV, ncols2) != 0;
++#endif // GGML_USE_HIP
+ }
+ 
+ bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_tensor * dst, const int DKQ, const int DV);
+-#endif // GGML_USE_HIP
+ 
+ // Function that performs a single iteration in for the KQ matrix multiplication:
+ template <int warp_size, int nwarps, int ncols1, int ncols2, int DKQ, int nbatch_fa, int nbatch_K,
+@@ -744,12 +748,12 @@ static __global__ void flash_attn_tile(
+ 
+     // Skip unused kernel variants for faster compilation:
+ 
+-#ifndef GCN
++#if !defined(GCN) && (defined(GGML_USE_HIP) || defined(GGML_USE_MUSA) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_TURING))
+     if constexpr (use_sparse) {
+         NO_DEVICE_CODE;
+         return;
+     }
+-#endif // GCN
++#endif
+ 
+     static_assert(!use_sparse || (ncols1 == 1 && !bias_indexed && !use_kv_rows), "bad sparse configuration");
+ 
+@@ -1101,7 +1105,6 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
+ 
+     constexpr size_t nbytes_shared = 0;
+ 
+-#ifdef GGML_USE_HIP
+     if constexpr (!bias_indexed && !use_kv_rows && ggml_cuda_flash_attn_ext_tile_may_use_sparse(DKQ, DV, ncols2, use_logit_softcap)) {
+         if (ggml_cuda_flash_attn_ext_tile_shall_use_sparse(cc, dst, DKQ, DV)) {
+             const int nwarps = ggml_cuda_fattn_tile_get_nthreads(DKQ, DV, ncols2, cc) / warp_size;
+@@ -1113,6 +1116,8 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
+         }
+     }
+ 
++#ifdef GGML_USE_HIP
++
+     // Limit indexed bias tile widths to avoid spilling registers on AMD.
+     // TODO: select the tile width in one function.
+     constexpr int max_cols = !bias_indexed ? 64 : DKQ == 64 ? 32 : use_kv_rows ? 16 : 8;
+diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
+index f19ed62..22cbd03 100644
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -127,7 +127,6 @@ void ggml_cuda_flash_attn_ext_compact_mask(
+ #endif // !defined(GGML_USE_MUSA)
+ }
+ 
+-#ifdef GGML_USE_HIP
+ bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_tensor * dst, const int DKQ, const int DV) {
+     const ggml_tensor * Q    = dst->src[0];
+     const ggml_tensor * K    = dst->src[1];
+@@ -144,7 +143,7 @@ bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_ten
+         return false;
+     }
+ 
+-    if (GGML_CUDA_CC_IS_GCN(cc)) {
++    if (GGML_CUDA_CC_IS_GCN(cc) || (GGML_CUDA_CC_IS_NVIDIA(cc) && !turing_mma_available(cc))) {
+         // Sparse compaction is not beneficial when the selected positions exceed 25% of the KV cache.
+         if (n_kv_max > n_kv/4) {
+             return false;
+@@ -175,7 +174,7 @@ bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_ten
+                 return (n_kv_max <= DKQ && n_kv >= 16384) ||
+                        (n_kv >= 32768 && (Q->ne[1] == 1 || n_kv_max <= 2*DKQ));
+             }
+-            return n_kv >= 4096 && (Q->ne[1] == 1 || n_kv_max < n_kv/8);
++            return n_kv >= 4096 && (Q->ne[1] == 1 || n_kv_max < n_kv/8 || GGML_CUDA_CC_IS_NVIDIA(cc));
+         }
+         if (DKQ == 320 && DV == 256) {
+             return n_kv >= 65536 && gqa_ratio >= 64;
+@@ -190,7 +189,6 @@ bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_ten
+ 
+     return false;
+ }
+-#endif // GGML_USE_HIP
+ 
+ bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_tensor * dst, const int ncols1, const int ncols2) {
+ #ifdef GGML_USE_MUSA
+diff --git a/ggml/src/ggml-cuda/mmvf.cu b/ggml/src/ggml-cuda/mmvf.cu
+index c016dfb..49c46e3 100644
+--- a/ggml/src/ggml-cuda/mmvf.cu
++++ b/ggml/src/ggml-cuda/mmvf.cu
+@@ -941,6 +941,11 @@ bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, ggml_type type_src1, in
+                 if (cc >= GGML_CUDA_CC_TURING) {
+                     return ne11 <= 4;
+                 }
++                // Pascal has no Tensor Cores; for tiny row counts (e.g. shared expert gate 1x2048),
++                // MMVF avoids cuBLAS SGEMM launch overhead, while larger routers (256x2048) prefer cuBLAS at ne11 >= 4.
++                if (src0_ne[1] <= 16) {
++                    return ne11 <= MMVF_MAX_BATCH_SIZE;
++                }
+                 return ne11 <= 3;
+             } else if (GGML_CUDA_CC_IS_AMD(cc)) {
+                 if (fp32_mma_hardware_available(cc)) {
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index b1d560c..7b44efa 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -493,8 +493,9 @@ static constexpr __device__ int get_mmvq_mmid_max_batch_for_device() {
+ 
+ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_dst, mmvq_parameter_table_id table_id, bool small_k = false, bool halve_iters = false) {
+     if (table_id == MMVQ_PARAMETERS_GENERIC || table_id == MMVQ_PARAMETERS_PASCAL_DP4A) {
+-        // Pascal cc 6.1/6.2 decode is bandwidth-bound on small SMs: 2 warps beat 4 for single-token.
+-        if (table_id == MMVQ_PARAMETERS_PASCAL_DP4A && ncols_dst == 1) {
++        // Pascal cc 6.1/6.2 decode is bandwidth-bound on small SMs: 2 warps beat 4 for single-token,
++        // and for small-K matrices (e.g. Qwen4 hc_up Q6_K 8192x256, 1 block/row) 2 warps avoid 50% idle threads.
++        if (table_id == MMVQ_PARAMETERS_PASCAL_DP4A && (ncols_dst == 1 || (small_k && ncols_dst <= 4))) {
+             return 2;
+         }
+         switch (ncols_dst) {
+@@ -1266,7 +1267,8 @@ static void mul_mat_vec_q_switch_ncols_dst(
+         // When K is small, increase rows_per_block to match nwarps so each warp has more work to do
+         // Trigger when the full thread block covers all K blocks in a single loop iteration and few threads remain idle.
+         const int  nwarps = calc_nwarps(type, c_ncols_dst, table_id);
+-        bool       use    = nwarps > 1 && blocks_per_row_x < nwarps * blocks_per_iter_1warp;
++        const int  blocks_per_iter_all = (nwarps * vdr * warp_size) / qi;
++        bool       use    = nwarps > 1 && blocks_per_row_x < blocks_per_iter_all;
+ 
+         constexpr std::array<ggml_type, 2> iq_slow_turing = {
+             GGML_TYPE_IQ3_XXS,
+@@ -1364,28 +1366,52 @@ static void mul_mat_vec_q_switch_ncols_dst(
+             }
+         } break;
+         case 2: {
+-            constexpr int c_ncols_dst = 2;
+-            std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
+-            mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
+-                 channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
+-                 sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
+-                 dims.first, dims.second, 0, ids_stride, stream);
++            static constexpr int c_ncols_dst = 2;
++            if (table_id == MMVQ_PARAMETERS_PASCAL_DP4A && should_use_small_k(c_ncols_dst)) {
++                std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id, true);
++                mul_mat_vec_q_switch_fusion<type, c_ncols_dst, true>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
++                     channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
++                     sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
++                     dims.first, dims.second, 0, ids_stride, stream);
++            } else {
++                std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
++                mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
++                     channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
++                     sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
++                     dims.first, dims.second, 0, ids_stride, stream);
++            }
+         } break;
+         case 3: {
+-            constexpr int c_ncols_dst = 3;
+-            std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
+-            mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
+-                 channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
+-                 sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
+-                 dims.first, dims.second, 0, ids_stride, stream);
++            static constexpr int c_ncols_dst = 3;
++            if (table_id == MMVQ_PARAMETERS_PASCAL_DP4A && should_use_small_k(c_ncols_dst)) {
++                std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id, true);
++                mul_mat_vec_q_switch_fusion<type, c_ncols_dst, true>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
++                     channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
++                     sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
++                     dims.first, dims.second, 0, ids_stride, stream);
++            } else {
++                std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
++                mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
++                     channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
++                     sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
++                     dims.first, dims.second, 0, ids_stride, stream);
++            }
+         } break;
+         case 4: {
+-            constexpr int c_ncols_dst = 4;
+-            std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
+-            mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
+-                 channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
+-                 sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
+-                 dims.first, dims.second, 0, ids_stride, stream);
++            static constexpr int c_ncols_dst = 4;
++            if (table_id == MMVQ_PARAMETERS_PASCAL_DP4A && should_use_small_k(c_ncols_dst)) {
++                std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id, true);
++                mul_mat_vec_q_switch_fusion<type, c_ncols_dst, true>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
++                     channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
++                     sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
++                     dims.first, dims.second, 0, ids_stride, stream);
++            } else {
++                std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
++                mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
++                     channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
++                     sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
++                     dims.first, dims.second, 0, ids_stride, stream);
++            }
+         } break;
+         case 5: {
+             constexpr int c_ncols_dst = 5;
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 4485e44..8c21cf5 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -828,11 +828,16 @@ void llama_context::sched_reserve() {
+     int n_inputs_tg        = -1;
+     int n_input_tensors_tg = -1;
+ 
+-    const uint32_t n_outputs_pp = std::min(n_tokens, cparams.n_outputs_max);
++    // DFlash token-decode batches (which run lm_head) never exceed block_size * n_seqs; reserving
++    // at full n_ubatch allocates hundreds of MiB for unused logits rows (e.g. 512 x 248K = 508 MiB).
++    const uint32_t n_tokens_res = (model.arch == LLM_ARCH_DFLASH && model.hparams.dflash_block_size > 0)
++        ? std::min<uint32_t>(n_tokens, std::max<uint32_t>(model.hparams.dflash_block_size * n_seqs, 32u))
++        : n_tokens;
++    const uint32_t n_outputs_pp = std::min(n_tokens_res, cparams.n_outputs_max);
+ 
+     // reserve pp (prompt processing) graph first so that buffers are only allocated once
+     {
+-        auto * gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(),
++        auto * gf = graph_reserve(n_tokens_res, n_seqs, n_outputs_pp, mctx.get(),
+                 model.no_alloc(), model.no_alloc() ? backend_buf_exp_size.data() : nullptr);
+         if (!gf) {
+             if (cparams.pipeline_parallel) {
+@@ -843,7 +848,7 @@ void llama_context::sched_reserve() {
+                     /*.parallel   =*/ false,
+                     /*.op_offload =*/ cparams.op_offload,
+                 });
+-                gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get());
++                gf = graph_reserve(n_tokens_res, n_seqs, n_outputs_pp, mctx.get());
+             }
+             if (!gf) {
+                 throw std::runtime_error("failed to allocate compute pp buffers");
+@@ -889,7 +894,7 @@ void llama_context::sched_reserve() {
+                 gf = graph_reserve(n_tokens, 1,      n_outputs_pp, mctx.get(), model.no_alloc());
+                 break;
+             default:
+-                gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(), model.no_alloc());
++                gf = graph_reserve(n_tokens_res, n_seqs, n_outputs_pp, mctx.get(), model.no_alloc());
+         };
+ 
+         if (!gf) {
+diff --git a/src/models/dflash.cpp b/src/models/dflash.cpp
+index 04749df..1171e90 100644
+--- a/src/models/dflash.cpp
++++ b/src/models/dflash.cpp
+@@ -558,17 +558,41 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
+ 
+ ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
+     auto * output = get_lm_head(*this, model);
+-    cur = build_lora_mm(output, cur);
++    static const int64_t draft_vocab = []() -> int64_t {
++        const char * env = std::getenv("LLAMA_QWEN4_DRAFT_VOCAB");
++        return env ? std::atoll(env) : 32768;
++    }();
++    constexpr int64_t qwen4_spc_beg = 248044;
++    constexpr int64_t qwen4_spc_cnt = 33; // 248044..248076
++    const bool use_qwen4_short = !model.output && !model.d2t && draft_vocab > 0 &&
++        output->ne[1] == 248320 && draft_vocab < qwen4_spc_beg;
++    if (use_qwen4_short) {
++        ggml_tensor * w_top = ggml_view_2d(ctx0, output, output->ne[0], draft_vocab, output->nb[1], 0);
++        ggml_tensor * w_spc = ggml_view_2d(ctx0, output, output->ne[0], qwen4_spc_cnt, output->nb[1], qwen4_spc_beg * output->nb[1]);
++        ggml_tensor * l_top = build_lora_mm(w_top, cur);
++        ggml_tensor * l_spc = build_lora_mm(w_spc, cur);
++        if (model.dflash_selector_hidden) {
++            // DFlash2 selector consumes logits directly; keep compact [draft_vocab + spc_cnt, B]
++            // so ggml_top_k scans ~7.6x fewer elements and avoids allocating a 248K-wide buffer.
++            cur = ggml_concat(ctx0, l_top, l_spc, 0);
++        } else {
++            ggml_tensor * full = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, output->ne[1], cur->ne[1]), -INFINITY);
++            full = ggml_set_2d_inplace(ctx0, full, l_top, full->nb[1], 0);
++            cur  = ggml_set_2d(ctx0, full, l_spc, full->nb[1], qwen4_spc_beg * sizeof(float));
++        }
++    } else {
++        cur = build_lora_mm(output, cur);
++    }
+ 
+     // a padded lm head (e.g. shared from the target): drop the rows past the vocabulary
+-    if (!model.d2t && cur->ne[0] > (int64_t) model.vocab.n_tokens()) {
++    if (!model.d2t && !use_qwen4_short && cur->ne[0] > (int64_t) model.vocab.n_tokens()) {
+         cur = ggml_cont(ctx0, ggml_view_2d(ctx0, cur, model.vocab.n_tokens(), cur->ne[1], cur->nb[1], 0));
+     }
+ 
+     // DFlash2 feeds these logits to the selector, so they need the target's output
+     // transforms; DFlash1 and DSpark read them through the sampler instead
+     if (model.dflash_selector_hidden) {
+-        if (hparams.f_logit_scale != 0.0f) {
++        if (hparams.f_logit_scale != 0.0f && hparams.f_logit_scale != 1.0f) {
+             cur = ggml_scale(ctx0, cur, hparams.f_logit_scale);
+         }
+         if (hparams.f_final_logit_softcapping > 0.0f && !hparams.dflash_softcap_post) {
+@@ -594,7 +618,11 @@ ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
+         cur = ggml_reshape_2d(ctx0, cur, n_vocab, n_outputs);
+     }
+     cb(cur, "result_output", -1);
+-    res->t_logits = cur;
++    // DFlash2 compact short-vocab logits are consumed only by build_dflash2_selector; do not
++    // expose a non-n_vocab tensor as res->t_logits.
++    if (!(use_qwen4_short && model.dflash_selector_hidden)) {
++        res->t_logits = cur;
++    }
+ 
+     return cur;
+ }
+diff --git a/src/models/dflash2.cpp b/src/models/dflash2.cpp
+index c37e962..6dbfa8c 100644
+--- a/src/models/dflash2.cpp
++++ b/src/models/dflash2.cpp
+@@ -117,7 +117,7 @@ ggml_tensor * llama_model_dflash::build_dflash2_conv(
+ 
+ // DFlash2 selector: top-k candidates per block position plus the pairwise
+ // transition scores, packed into the nextn output slot for the CPU-side walk.
+-static void build_dflash2_selector(llm_graph_context & g, const llama_model & model, ggml_tensor * tokens) {
++static void build_dflash2_selector(llm_graph_context & g, const llama_model & model, ggml_tensor * tokens, ggml_tensor * logits) {
+     ggml_context * ctx0 = g.ctx0;
+     auto         & res  = g.res;
+ 
+@@ -129,7 +129,7 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
+     const int64_t rank     = hparams.dflash_selector_rank;
+     const int64_t n_blocks = g.ubatch.n_seqs_unq;
+     GGML_ASSERT(n_blocks > 0 && n_tokens % n_blocks == 0);
+-    GGML_ASSERT(res->t_logits->ne[1] == n_tokens);
++    GGML_ASSERT(logits != nullptr && logits->ne[1] == n_tokens);
+     if (!tokens) {
+         return;
+     }
+@@ -138,10 +138,24 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
+     const int64_t block_size = std::min<int64_t>(tokens_per_block, hparams.dflash_block_size);
+     const int64_t row_used   = top_k + top_k * top_k;
+ 
+-    ggml_tensor * candidates  = ggml_top_k(ctx0, res->t_logits, top_k);
+-    ggml_tensor * logits_rows = ggml_reshape_3d(ctx0, res->t_logits, 1, res->t_logits->ne[0], n_tokens);
++    ggml_tensor * candidates  = ggml_top_k(ctx0, logits, top_k);
++    ggml_tensor * logits_rows = ggml_reshape_3d(ctx0, logits, 1, logits->ne[0], n_tokens);
+     ggml_tensor * unary       = ggml_reshape_2d(ctx0,
+             ggml_get_rows(ctx0, logits_rows, candidates), top_k, n_tokens);
++
++    // If logits used compact Qwen4 short vocab ([0..draft_vocab-1] | [248044..248076]),
++    // remap special-token indices >= draft_vocab back to real target token IDs.
++    constexpr int64_t qwen4_spc_beg = 248044;
++    constexpr int64_t qwen4_spc_cnt = 33;
++    if (logits->ne[0] < (int64_t) model.vocab.n_tokens() && (int64_t) model.vocab.n_tokens() == 248320 &&
++            logits->ne[0] > qwen4_spc_cnt) {
++        const int64_t draft_vocab = logits->ne[0] - qwen4_spc_cnt;
++        ggml_tensor * cand_f = ggml_cast(ctx0, candidates, GGML_TYPE_F32);
++        ggml_tensor * is_spc = ggml_step(ctx0, ggml_scale_bias(ctx0, cand_f, 1.0f, -float(draft_vocab) + 0.5f));
++        cand_f = ggml_add(ctx0, cand_f, ggml_scale(ctx0, is_spc, float(qwen4_spc_beg - draft_vocab)));
++        candidates = ggml_cast(ctx0, cand_f, GGML_TYPE_I32);
++    }
++
+     ggml_tensor * gate        = g.build_lora_mm(model.dflash_selector_hidden, res->t_embd);
+ 
+     // Everything below indexes [.., tokens_per_block, n_blocks]: the block
+@@ -222,7 +236,7 @@ llama_model_dflash::graph_dflash2::graph_dflash2(const llm_graph_params & params
+     ggml_tensor * inp_tokens = build_inp_tokens();
+     ggml_tensor * cur        = build_layers(inp_tokens);
+ 
+-    build_logits(cur);
++    ggml_tensor * logits = build_logits(cur);
+ 
+-    build_dflash2_selector(*this, model, inp_tokens);
++    build_dflash2_selector(*this, model, inp_tokens, logits);
+ }
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 215b78a..3ffdfad 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -505,12 +505,6 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+     ggml_build_forward_expand(gf, res_hc);
+ 
+     for (int il = 0; il < n_layer; ++il) {
+-        if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
+-            res->t_layer_inp[il] = hc_stream_mean(ctx0, res_hc);
+-            cb(res->t_layer_inp[il], "layer_inp", il);
+-            ggml_build_forward_expand(gf, res->t_layer_inp[il]);
+-        }
+-
+         if (hparams.is_ple(il)) {
+             res_hc = build_ple(inp->get_recr(), ple_emb, res_hc, il);
+         }
+@@ -524,6 +518,11 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+                 il);
+         ggml_tensor * cur = attn_mix.cur;
+ 
++        if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
++            res->t_layer_inp[il] = cur;
++            cb(res->t_layer_inp[il], "layer_inp", il);
++        }
++
+         ggml_build_forward_expand(gf, cur);
+ 
+         if (hparams.is_recr(il)) {
+@@ -677,7 +676,27 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
+     cb(cur, "result_norm", -1);
+     res->t_embd = cur;
+ 
+-    cur = build_lora_mm(model.output, cur);
++    // qwengine-style reduced-vocab draft head: Qwen4 BPE ranks 0..N-1 are the highest-frequency
++    // tokens and control specials (<|im_end|>, </think>, <tool_call>, ...) live contiguously at
++    // 248044..248076. Projecting only those zero-copy views cuts draft lm_head bandwidth ~7.6x
++    // while target verification still uses the full 248,320-row lm_head (100% exact outputs).
++    static const int64_t draft_vocab = []() -> int64_t {
++        const char * env = std::getenv("LLAMA_QWEN4_DRAFT_VOCAB");
++        return env ? std::atoll(env) : 32768;
++    }();
++    constexpr int64_t qwen4_spc_beg = 248044;
++    constexpr int64_t qwen4_spc_cnt = 33; // 248044..248076
++    if (draft_vocab > 0 && model.output->ne[1] == 248320 && draft_vocab < qwen4_spc_beg) {
++        ggml_tensor * w_top = ggml_view_2d(ctx0, model.output, model.output->ne[0], draft_vocab, model.output->nb[1], 0);
++        ggml_tensor * w_spc = ggml_view_2d(ctx0, model.output, model.output->ne[0], qwen4_spc_cnt, model.output->nb[1], qwen4_spc_beg * model.output->nb[1]);
++        ggml_tensor * l_top = build_lora_mm(w_top, cur);
++        ggml_tensor * l_spc = build_lora_mm(w_spc, cur);
++        ggml_tensor * full  = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, model.output->ne[1], cur->ne[1]), -INFINITY);
++        full = ggml_set_2d_inplace(ctx0, full, l_top, full->nb[1], 0);
++        cur  = ggml_set_2d(ctx0, full, l_spc, full->nb[1], qwen4_spc_beg * sizeof(float));
++    } else {
++        cur = build_lora_mm(model.output, cur);
++    }
+     cb(cur, "result_output", -1);
+     res->t_logits = cur;
+ }

@@ -1,0 +1,10 @@
+[Unit]
+Description=Qwen4-35B-A3B llama-server backend (:18080)
+StopWhenUnneeded=yes
+
+[Service]
+Type=exec
+ExecStart=@SCRIPT_PATH@ @MODE@ --port 18080
+ExecStartPost=/bin/bash -c 'for i in $(seq 1 180); do kill -0 "$MAINPID" 2>/dev/null || exit 1; curl -sf http://127.0.0.1:18080/health >/dev/null && exit 0; sleep 0.5; done; exit 1'
+TimeoutStartSec=120
+TimeoutStopSec=15

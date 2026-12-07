@@ -1,0 +1,9 @@
+[Unit]
+Description=On-demand idle-stopping proxy for Qwen4-35B-A3B
+Requires=qwen4-server.service
+After=qwen4-server.service
+Requires=qwen4-proxy.socket
+After=qwen4-proxy.socket
+
+[Service]
+ExecStart=/usr/lib/systemd/systemd-socket-proxyd --exit-idle-time=@IDLE_TIMEOUT@ 127.0.0.1:18080

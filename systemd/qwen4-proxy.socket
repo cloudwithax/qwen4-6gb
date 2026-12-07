@@ -1,0 +1,9 @@
+[Unit]
+Description=Socket activation for local Qwen4-35B-A3B server (:8080)
+
+[Socket]
+ListenStream=127.0.0.1:8080
+NoDelay=true
+
+[Install]
+WantedBy=sockets.target
