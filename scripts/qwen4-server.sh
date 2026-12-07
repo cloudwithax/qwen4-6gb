@@ -54,7 +54,7 @@ if [[ "$MODE" != "fit" && -r "$DFLASH_Q4" ]]; then
   DFLASH_ARGS=(
     -md "$DFLASH_Q4" -ngld all
     --spec-type ngram-mod,draft-dflash2
-    --spec-ngram-mod-n-match 16 --spec-ngram-mod-n-min 3 --spec-ngram-mod-n-max 3
+    --spec-ngram-mod-n-match 16 --spec-ngram-mod-n-min 3 --spec-ngram-mod-n-max 12
     --spec-draft-n-max 3 --spec-draft-p-min 0 --spec-draft-sampling probabilistic
   )
 elif [[ "$MODE" != "fit" && -r "$DFLASH_Q8" ]]; then
@@ -62,7 +62,7 @@ elif [[ "$MODE" != "fit" && -r "$DFLASH_Q8" ]]; then
   DFLASH_ARGS=(
     -md "$DFLASH_Q8" -ngld all
     --spec-type ngram-mod,draft-dflash2
-    --spec-ngram-mod-n-match 16 --spec-ngram-mod-n-min 3 --spec-ngram-mod-n-max 3
+    --spec-ngram-mod-n-match 16 --spec-ngram-mod-n-min 3 --spec-ngram-mod-n-max 12
     --spec-draft-n-max 3 --spec-draft-p-min 0 --spec-draft-sampling probabilistic
   )
 else
@@ -85,7 +85,7 @@ calc_moe_cache_args() {
     (( cache_mib > 19500 )) && cache_mib=19500
   fi
   if (( cache_mib >= 64 )); then
-    MOE_CACHE_ARGS=(--moe-cache-mib "$cache_mib" --moe-cache-cpu-share 0.95)
+    MOE_CACHE_ARGS=(--moe-cache-mib "$cache_mib" --moe-cache-cpu-share 0.99)
   else
     MOE_CACHE_ARGS=()
   fi
@@ -99,7 +99,7 @@ COMMON=(
   -ngl all --fit off
   --load-mode auto --lazy-mode on
   --cpu-moe
-  -fa on -np 1 -t "$THREADS"
+  -fa on -np 1 -t "$THREADS" --poll 0
   # Cap prompt-cache RAM at 2 GiB so ~25 fine-grained GDN+DFlash2 checkpoints (~81 MiB each)
   # stay hot for coding-agent cache hits without evicting the 20.5 GB Shard 1 from page cache.
   -cram 2048 -ctxcp 32 -cms 2048
@@ -111,15 +111,15 @@ COMMON=(
 MOE_CACHE_ARGS=()
 case "$MODE" in
   coding)
-    calc_moe_cache_args 4460
+    calc_moe_cache_args 4220
     EXTRA=(-ot "$OT_BASE" -c 196608 -ctk q4_0 -ctv q4_0 -ub 256 -b 512 "${MOE_CACHE_ARGS[@]}")
     ;;
   balanced)
-    calc_moe_cache_args 4170
+    calc_moe_cache_args 3960
     EXTRA=(-ot "$OT_BASE" -c 163840 -ctk q4_0 -ctv q4_0 -ub 256 -b 512 "${MOE_CACHE_ARGS[@]}")
     ;;
   long)
-    calc_moe_cache_args 5060
+    calc_moe_cache_args 4680
     EXTRA=(-ot "$OT_BASE" -c 262144 -ctk q4_0 -ctv q4_0 -ub 256 -b 512 "${MOE_CACHE_ARGS[@]}")
     ;;
   fast)
