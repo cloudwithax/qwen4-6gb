@@ -69,10 +69,30 @@ else
   DFLASH_ARGS=(--spec-type draft-mtp --spec-draft-n-max 1)
 fi
 
+# llama-server uses the last context flag. A zero value selects Qwen4's trained window.
+turing_scratch_mib() {
+  local ctx=$1
+  shift
+  while (( $# >= 2 )); do
+    case "$1" in
+      -c|--ctx-size|--ctx_size)
+        if [[ "$2" =~ ^[0-9]+$ ]]; then
+          ctx=$(( 10#$2 ))
+        fi
+        ;;
+    esac
+    shift
+  done
+  (( ctx > 0 )) || ctx=1048576
+  # Turing MMA expands K and V to FP16: 2 tensors x 2 heads x 256 values x 2 bytes per token.
+  echo $(( (ctx + 511) / 512 ))
+}
+
 # Auto-size --moe-cache-mib from live free VRAM after accounting for model and attention buffers.
 configure_cached_mode() {
   local ctx=$1 kv=$2 ubatch=$3
   local base_mib=$(( $4 + DFLASH_EXTRA_MIB ))
+  shift 4
   local reserve_mib=${QWEN4_VRAM_RESERVE_MIB:-300}
   local cache_mib
   if [[ -n "${QWEN4_MOE_CACHE_MIB:-}" ]]; then
@@ -86,9 +106,10 @@ configure_cached_mode() {
     IFS=', ' read -r free_mib compute_cap <<< "$gpu_info"
     [[ "$free_mib" =~ ^[0-9]+$ ]] || free_mib=0
     if [[ "$compute_cap" == "7.5" ]]; then
-      # Turing MMA expands K and V to FP16: 2 tensors x 2 heads x 256 values x 2 bytes per token.
+      local scratch_mib
+      scratch_mib=$(turing_scratch_mib "$ctx" "$@")
       # Allow another 256 MiB for the CUDA workspace that grows during inference.
-      base_mib=$(( base_mib + ctx / 512 + 256 ))
+      base_mib=$(( base_mib + scratch_mib + 256 ))
     fi
     cache_mib=$(( free_mib - base_mib - reserve_mib ))
     (( cache_mib > 19500 )) && cache_mib=19500
@@ -118,10 +139,10 @@ COMMON=(
 
 # Cached modes take context length, KV type, microbatch size and base VRAM in MiB.
 case "$MODE" in
-  coding)   configure_cached_mode 196608 q4_0 256 4220 ;;
-  balanced) configure_cached_mode 163840 q4_0 256 3960 ;;
-  long)     configure_cached_mode 262144 q4_0 256 4680 ;;
-  fast)     configure_cached_mode 16384  q8_0 512 2850 ;;
+  coding)   configure_cached_mode 196608 q4_0 256 4220 "$@" ;;
+  balanced) configure_cached_mode 163840 q4_0 256 3960 "$@" ;;
+  long)     configure_cached_mode 262144 q4_0 256 4680 "$@" ;;
+  fast)     configure_cached_mode 16384  q8_0 512 2850 "$@" ;;
   fit)
     EXTRA=(-ot "${OT_BASE},ffn_.*_shexp=CPU" -c 16384 -ctk q8_0 -ctv q8_0 -ub 256 -b 512)
     ;;
