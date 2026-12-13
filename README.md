@@ -71,6 +71,12 @@ cd qwen4-6gb
 ./scripts/qwen4-server.sh
 ```
 
+### NVIDIA Tesla T4 (Turing, SM 7.5)
+
+On a single T4, setup detects compute capability 7.5 and builds the Q4_0, Q8_0 and FP16 FlashAttention kernels used by the presets. To target the T4 when building without a visible GPU, run `CUDA_ARCH=75 ./scripts/setup.sh`. The tested toolchain uses CUDA 12.8 with cuBLAS and NVML development headers and CMake 3.31.
+
+Turing's tensor cores use FP16 scratch space for quantized keys and values. The launcher allows 2 KiB per context token (384 MiB in `coding`, 512 MiB in `long`) plus 256 MiB for CUDA workspace when sizing the MoE cache. An explicit `QWEN4_MOE_CACHE_MIB` overrides automatic sizing.
+
 ### Modes
 
 ```bash

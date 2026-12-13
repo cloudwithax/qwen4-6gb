@@ -69,25 +69,33 @@ else
   DFLASH_ARGS=(--spec-type draft-mtp --spec-draft-n-max 1)
 fi
 
-# Auto-size --moe-cache-mib from live free VRAM so desktop/browser VRAM changes never cause OOM,
-# and cards with 8GB/12GB/16GB/24GB automatically cache far more hot experts on GPU.
-calc_moe_cache_args() {
-  local base_mib=$(( $1 + DFLASH_EXTRA_MIB ))
+# Auto-size --moe-cache-mib from live free VRAM after accounting for model and attention buffers.
+configure_cached_mode() {
+  local ctx=$1 kv=$2 ubatch=$3
+  local base_mib=$(( $4 + DFLASH_EXTRA_MIB ))
   local reserve_mib=${QWEN4_VRAM_RESERVE_MIB:-300}
   local cache_mib
   if [[ -n "${QWEN4_MOE_CACHE_MIB:-}" ]]; then
     cache_mib=$QWEN4_MOE_CACHE_MIB
   else
-    local free_mib
-    free_mib=$(nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits 2>/dev/null | head -n1 | tr -dc '0-9')
-    free_mib=${free_mib:-0}
+    local gpu_info free_mib compute_cap
+    if ! gpu_info=$(nvidia-smi --query-gpu=memory.free,compute_cap --format=csv,noheader,nounits 2>/dev/null); then
+      # Older drivers may only expose the free memory.
+      gpu_info=$(nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits 2>/dev/null || true)
+    fi
+    IFS=', ' read -r free_mib compute_cap <<< "$gpu_info"
+    [[ "$free_mib" =~ ^[0-9]+$ ]] || free_mib=0
+    if [[ "$compute_cap" == "7.5" ]]; then
+      # Turing MMA expands K and V to FP16: 2 tensors x 2 heads x 256 values x 2 bytes per token.
+      # Allow another 256 MiB for the CUDA workspace that grows during inference.
+      base_mib=$(( base_mib + ctx / 512 + 256 ))
+    fi
     cache_mib=$(( free_mib - base_mib - reserve_mib ))
     (( cache_mib > 19500 )) && cache_mib=19500
   fi
+  EXTRA=(-ot "$OT_BASE" -c "$ctx" -ctk "$kv" -ctv "$kv" -ub "$ubatch" -b 512)
   if (( cache_mib >= 64 )); then
-    MOE_CACHE_ARGS=(--moe-cache-mib "$cache_mib" --moe-cache-cpu-share 0.99)
-  else
-    MOE_CACHE_ARGS=()
+    EXTRA+=(--moe-cache-mib "$cache_mib" --moe-cache-cpu-share 0.99)
   fi
 }
 
@@ -108,24 +116,12 @@ COMMON=(
   --host 127.0.0.1 --port 8080
 )
 
-MOE_CACHE_ARGS=()
+# Cached modes take context length, KV type, microbatch size and base VRAM in MiB.
 case "$MODE" in
-  coding)
-    calc_moe_cache_args 4220
-    EXTRA=(-ot "$OT_BASE" -c 196608 -ctk q4_0 -ctv q4_0 -ub 256 -b 512 "${MOE_CACHE_ARGS[@]}")
-    ;;
-  balanced)
-    calc_moe_cache_args 3960
-    EXTRA=(-ot "$OT_BASE" -c 163840 -ctk q4_0 -ctv q4_0 -ub 256 -b 512 "${MOE_CACHE_ARGS[@]}")
-    ;;
-  long)
-    calc_moe_cache_args 4680
-    EXTRA=(-ot "$OT_BASE" -c 262144 -ctk q4_0 -ctv q4_0 -ub 256 -b 512 "${MOE_CACHE_ARGS[@]}")
-    ;;
-  fast)
-    calc_moe_cache_args 2850
-    EXTRA=(-ot "$OT_BASE" -c 16384 -ctk q8_0 -ctv q8_0 -ub 512 -b 512 "${MOE_CACHE_ARGS[@]}")
-    ;;
+  coding)   configure_cached_mode 196608 q4_0 256 4220 ;;
+  balanced) configure_cached_mode 163840 q4_0 256 3960 ;;
+  long)     configure_cached_mode 262144 q4_0 256 4680 ;;
+  fast)     configure_cached_mode 16384  q8_0 512 2850 ;;
   fit)
     EXTRA=(-ot "${OT_BASE},ffn_.*_shexp=CPU" -c 16384 -ctk q8_0 -ctv q8_0 -ub 256 -b 512)
     ;;

@@ -6,7 +6,7 @@
 # Environment overrides:
 #   LLAMA_DIR   (default: $HOME/llama.cpp)
 #   MODEL_DIR   (default: $HOME/models/Qwen4-35B-A3B)
-#   CUDA_ARCH   (default: native; e.g. 61 for GTX 1060, 86 for RTX 30xx, 89 for RTX 40xx, 120 for RTX 50xx)
+#   CUDA_ARCH   (auto: 75 on a T4, native otherwise; e.g. 61 for GTX 1060, 86 for RTX 30xx)
 #   SKIP_BUILD  (default: 0)
 #   SKIP_MODELS (default: 0)
 set -euo pipefail
@@ -16,10 +16,27 @@ PATCH_FILE="$REPO_ROOT/patches/llama.cpp-6606b17-qwen4-dflash2-pascal.patch"
 LLAMA_COMMIT="6606b17"
 LLAMA_DIR="${LLAMA_DIR:-$HOME/llama.cpp}"
 MODEL_DIR="${MODEL_DIR:-$HOME/models/Qwen4-35B-A3B}"
-CUDA_ARCH="${CUDA_ARCH:-native}"
 JOBS="$(nproc 2>/dev/null || echo 4)"
 
 if [[ "${SKIP_BUILD:-0}" != "1" ]]; then
+  # NVIDIA's Ubuntu packages can install nvcc outside PATH.
+  if [[ -z "${CUDACXX:-}" && -x /usr/local/cuda/bin/nvcc ]] && ! command -v nvcc >/dev/null; then
+    export CUDACXX=/usr/local/cuda/bin/nvcc
+  fi
+
+  if [[ -z "${CUDA_ARCH:-}" ]]; then
+    CUDA_ARCH=native
+    if [[ "$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null)" == "7.5" ]]; then
+      CUDA_ARCH=75
+    fi
+  fi
+
+  # On Turing, build only the KV combinations used by the server presets and drafter.
+  FA_QUANTS="q4_0-q4_0;q8_0-q8_0;f16-f16"
+  if [[ "$CUDA_ARCH" != 75 && "$CUDA_ARCH" != 75-real ]]; then
+    FA_QUANTS+=";bf16-bf16;f8_e4m3-f8_e4m3"
+  fi
+
   echo "==> Preparing llama.cpp at commit $LLAMA_COMMIT in $LLAMA_DIR"
   if [[ ! -d "$LLAMA_DIR/.git" ]]; then
     git clone https://github.com/ggml-org/llama.cpp "$LLAMA_DIR"
@@ -45,7 +62,7 @@ if [[ "${SKIP_BUILD:-0}" != "1" ]]; then
     -DGGML_CUDA=ON \
     -DCMAKE_CUDA_ARCHITECTURES="$CUDA_ARCH" \
     -DGGML_CUDA_FA_ALL_QUANTS=OFF \
-    -DGGML_CUDA_FA_QUANTS="q4_0-q4_0;q8_0-q8_0;f16-f16;bf16-bf16;f8_e4m3-f8_e4m3"
+    -DGGML_CUDA_FA_QUANTS="$FA_QUANTS"
   cmake --build "$LLAMA_DIR/build" --target llama-server llama-quantize llama-bench -j "$JOBS"
 fi
 
