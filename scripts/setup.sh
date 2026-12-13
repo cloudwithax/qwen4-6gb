@@ -55,6 +55,11 @@ if [[ "${SKIP_BUILD:-0}" != "1" ]]; then
       git -C "$LLAMA_DIR" apply "$patch_file"
     elif git -C "$LLAMA_DIR" apply --reverse --check "$patch_file" 2>/dev/null; then
       echo "==> Patch already applied: $(basename "$patch_file")"
+    # The first prefetch build used a 512-token cutoff. Only undo a complete match.
+    elif [[ "$patch_file" == *-qwen4-prefetch.patch ]] &&
+         sed 's/ne\[2\] >= 1536/ne[2] >= 512/' "$patch_file" | git -C "$LLAMA_DIR" apply --reverse - 2>/dev/null; then
+      echo "==> Updating the prefetch cutoff to 1536 tokens"
+      git -C "$LLAMA_DIR" apply "$patch_file"
     else
       echo "ERROR: Cannot apply $patch_file to $LLAMA_DIR at $LLAMA_COMMIT" >&2
       exit 1
