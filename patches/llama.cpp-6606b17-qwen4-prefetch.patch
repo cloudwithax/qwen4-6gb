@@ -105,7 +105,7 @@ diff --git a/src/llama-context.cpp b/src/llama-context.cpp
 +    // the router ID round trip. Small batches keep the sparse copy path.
 +    const char * enabled = getenv("LLAMA_QWEN4_PREFETCH");
 +    if (!st.prefill && enabled && atoi(enabled) != 0 && !lctx->moe_cache && lctx->model.arch == LLM_ARCH_QWEN4EXP &&
-+            node->op == GGML_OP_MUL_MAT_ID && node->ne[2] >= 512 && strncmp(ggml_backend_name(backend), "CUDA", 4) == 0) {
++            node->op == GGML_OP_MUL_MAT_ID && node->ne[2] >= 1536 && strncmp(ggml_backend_name(backend), "CUDA", 4) == 0) {
 +        if (!lctx->prefetch) {
 +            lctx->prefetch = std::make_unique<expert_prefetch>(lctx->model, backend);
 +        }
