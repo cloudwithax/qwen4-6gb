@@ -2,8 +2,9 @@
 # Qwen4-35B-A3B (Unsloth UD-IQ4_XS) on 6GB+ NVIDIA GPUs via patched llama-server.
 # Optimized for >128K coding-agent sessions with heavy prefix cache hits.
 #
-# usage: qwen4-server.sh [coding|balanced|long|fast|fit] [extra llama-server args...]
+# usage: qwen4-server.sh [coding|t4|balanced|long|fast|fit] [extra llama-server args...]
 #   coding   (default): 192K ctx, q4_0 KV, ub=256, auto MoE cache, DFlash2 Q4_K_M + ngram-mod (~5.7 GB VRAM on 6GB)
+#   t4:                 192K ctx, q4_0 KV, ub=4096, fixed expert placement for a dedicated 16 GB Tesla T4
 #   balanced:           160K ctx, q4_0 KV, ub=256, auto MoE cache, DFlash2 Q4_K_M + ngram-mod (~5.7 GB VRAM on 6GB)
 #   long:               262K ctx, q4_0 KV, ub=256, auto MoE cache, DFlash2 Q4_K_M + ngram-mod (~5.7 GB VRAM on 6GB)
 #   fast:                16K ctx, q8_0 KV, ub=512, auto MoE cache, DFlash2 Q4_K_M + ngram-mod (~5.2 GB VRAM on 6GB, ~40 t/s)
@@ -15,7 +16,8 @@
 #   QWEN4_THREADS           CPU threads (default: physical core count, ideal for CPU MoE GEMV)
 #   QWEN4_MOE_CACHE_MIB     override auto-sized GPU MoE expert cache in MiB (0 disables)
 #   QWEN4_VRAM_RESERVE_MIB  VRAM safety headroom to leave free for desktop/OS (default: 300)
-#   QWEN4_PREWARM           1 (default) sequentially prewarms Shard 1 into page cache if >=22 GiB RAM free; 0 disables
+#   QWEN4_PREWARM           sequentially prewarm Shard 1 if >=22 GiB RAM free (default: 0 in t4, 1 otherwise)
+#   LLAMA_QWEN4_PREFETCH    1 in t4 mode to upload expert weights ahead of compute; 0 disables
 #   LLAMA_QWEN4_DRAFT_VOCAB 32768 (default in patched binary; 0 disables zero-VRAM 32K draft lm_head)
 # OpenAI-compatible endpoint: http://127.0.0.1:8080/v1
 set -euo pipefail
@@ -37,6 +39,16 @@ detect_physical_cores() {
   echo "$cores"
 }
 THREADS=${QWEN4_THREADS:-$(detect_physical_cores)}
+
+LOAD_MODE=auto
+if [[ "$MODE" == t4 ]]; then
+  # Load CPU experts into CUDA host buffers so uploads can overlap computation.
+  LOAD_MODE=none
+  QWEN4_PREWARM=${QWEN4_PREWARM:-0}
+  export LLAMA_QWEN4_PREFETCH=${LLAMA_QWEN4_PREFETCH:-1}
+  # Short prompts finish sooner on the CPU than transferring experts over PCIe.
+  export GGML_OP_OFFLOAD_MIN_BATCH=${GGML_OP_OFFLOAD_MIN_BATCH:-192}
+fi
 
 # Background sequential page-cache prewarm for Shard 1 (~20.5 GB) so mmap avoids cold random page faults.
 # Leaves Shard 2 (11.5 GB Engram/PLE table) lazy-read from NVMe.
@@ -69,25 +81,54 @@ else
   DFLASH_ARGS=(--spec-type draft-mtp --spec-draft-n-max 1)
 fi
 
-# Auto-size --moe-cache-mib from live free VRAM so desktop/browser VRAM changes never cause OOM,
-# and cards with 8GB/12GB/16GB/24GB automatically cache far more hot experts on GPU.
-calc_moe_cache_args() {
-  local base_mib=$(( $1 + DFLASH_EXTRA_MIB ))
+# llama-server uses the last context flag. A zero value selects Qwen4's trained window.
+turing_scratch_mib() {
+  local ctx=$1
+  shift
+  while (( $# >= 2 )); do
+    case "$1" in
+      -c|--ctx-size|--ctx_size)
+        if [[ "$2" =~ ^[0-9]+$ ]]; then
+          ctx=$(( 10#$2 ))
+        fi
+        ;;
+    esac
+    shift
+  done
+  (( ctx > 0 )) || ctx=1048576
+  # Turing MMA expands K and V to FP16: 2 tensors x 2 heads x 256 values x 2 bytes per token.
+  echo $(( (ctx + 511) / 512 ))
+}
+
+# Auto-size --moe-cache-mib from live free VRAM after accounting for model and attention buffers.
+configure_cached_mode() {
+  local ctx=$1 kv=$2 ubatch=$3
+  local base_mib=$(( $4 + DFLASH_EXTRA_MIB ))
+  shift 4
   local reserve_mib=${QWEN4_VRAM_RESERVE_MIB:-300}
   local cache_mib
   if [[ -n "${QWEN4_MOE_CACHE_MIB:-}" ]]; then
     cache_mib=$QWEN4_MOE_CACHE_MIB
   else
-    local free_mib
-    free_mib=$(nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits 2>/dev/null | head -n1 | tr -dc '0-9')
-    free_mib=${free_mib:-0}
+    local gpu_info free_mib compute_cap
+    if ! gpu_info=$(nvidia-smi --query-gpu=memory.free,compute_cap --format=csv,noheader,nounits 2>/dev/null); then
+      # Older drivers may only expose the free memory.
+      gpu_info=$(nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits 2>/dev/null || true)
+    fi
+    IFS=', ' read -r free_mib compute_cap <<< "$gpu_info"
+    [[ "$free_mib" =~ ^[0-9]+$ ]] || free_mib=0
+    if [[ "$compute_cap" == "7.5" ]]; then
+      local scratch_mib
+      scratch_mib=$(turing_scratch_mib "$ctx" "$@")
+      # Allow another 256 MiB for the CUDA workspace that grows during inference.
+      base_mib=$(( base_mib + scratch_mib + 256 ))
+    fi
     cache_mib=$(( free_mib - base_mib - reserve_mib ))
     (( cache_mib > 19500 )) && cache_mib=19500
   fi
+  EXTRA=(--cpu-moe -ot "$OT_BASE" -c "$ctx" -ctk "$kv" -ctv "$kv" -ub "$ubatch" -b 512)
   if (( cache_mib >= 64 )); then
-    MOE_CACHE_ARGS=(--moe-cache-mib "$cache_mib" --moe-cache-cpu-share 0.99)
-  else
-    MOE_CACHE_ARGS=()
+    EXTRA+=(--moe-cache-mib "$cache_mib" --moe-cache-cpu-share 0.99)
   fi
 }
 
@@ -97,8 +138,7 @@ OT_BASE='per_layer_token_embd=CPU,token_embd\.weight=CPU'
 COMMON=(
   -m "$MODEL" --alias qwen4-35b-a3b
   -ngl all --fit off
-  --load-mode auto --lazy-mode on
-  --cpu-moe
+  --load-mode "$LOAD_MODE" --lazy-mode on
   -fa on -np 1 -t "$THREADS" --poll 0
   # Cap prompt-cache RAM at 2 GiB so ~25 fine-grained GDN+DFlash2 checkpoints (~81 MiB each)
   # stay hot for coding-agent cache hits without evicting the 20.5 GB Shard 1 from page cache.
@@ -108,29 +148,21 @@ COMMON=(
   --host 127.0.0.1 --port 8080
 )
 
-MOE_CACHE_ARGS=()
+# Cached modes take context length, KV type, microbatch size and base VRAM in MiB.
 case "$MODE" in
-  coding)
-    calc_moe_cache_args 4220
-    EXTRA=(-ot "$OT_BASE" -c 196608 -ctk q4_0 -ctv q4_0 -ub 256 -b 512 "${MOE_CACHE_ARGS[@]}")
+  coding)   configure_cached_mode 196608 q4_0 256 4220 "$@" ;;
+  t4)
+    # Keep later expert layers on the GPU and batch more tokens per transfer.
+    EXTRA=(--n-cpu-moe 26 -ot "$OT_BASE" -c 196608 -ctk q4_0 -ctv q4_0 -ub 4096 -b 4096)
     ;;
-  balanced)
-    calc_moe_cache_args 3960
-    EXTRA=(-ot "$OT_BASE" -c 163840 -ctk q4_0 -ctv q4_0 -ub 256 -b 512 "${MOE_CACHE_ARGS[@]}")
-    ;;
-  long)
-    calc_moe_cache_args 4680
-    EXTRA=(-ot "$OT_BASE" -c 262144 -ctk q4_0 -ctv q4_0 -ub 256 -b 512 "${MOE_CACHE_ARGS[@]}")
-    ;;
-  fast)
-    calc_moe_cache_args 2850
-    EXTRA=(-ot "$OT_BASE" -c 16384 -ctk q8_0 -ctv q8_0 -ub 512 -b 512 "${MOE_CACHE_ARGS[@]}")
-    ;;
+  balanced) configure_cached_mode 163840 q4_0 256 3960 "$@" ;;
+  long)     configure_cached_mode 262144 q4_0 256 4680 "$@" ;;
+  fast)     configure_cached_mode 16384  q8_0 512 2850 "$@" ;;
   fit)
-    EXTRA=(-ot "${OT_BASE},ffn_.*_shexp=CPU" -c 16384 -ctk q8_0 -ctv q8_0 -ub 256 -b 512)
+    EXTRA=(--cpu-moe -ot "${OT_BASE},ffn_.*_shexp=CPU" -c 16384 -ctk q8_0 -ctv q8_0 -ub 256 -b 512)
     ;;
   *)
-    echo "usage: $0 [coding|balanced|long|fast|fit] [extra args]" >&2
+    echo "usage: $0 [coding|t4|balanced|long|fast|fit] [extra args]" >&2
     exit 1
     ;;
 esac

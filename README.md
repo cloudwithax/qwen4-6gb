@@ -71,10 +71,23 @@ cd qwen4-6gb
 ./scripts/qwen4-server.sh
 ```
 
+### NVIDIA Tesla T4 (Turing, SM 7.5)
+
+On a single T4, setup detects compute capability 7.5 and builds the Q4_0, Q8_0 and FP16 FlashAttention kernels used by the presets. To target the T4 when building without a visible GPU, run `CUDA_ARCH=75 ./scripts/setup.sh`. The tested toolchain uses CUDA 12.8 with cuBLAS and NVML development headers and CMake 3.31.
+
+Turing's tensor cores use FP16 scratch space for quantized keys and values. The launcher allows 2 KiB per context token (384 MiB in `coding`, 512 MiB in `long`) plus 256 MiB for CUDA workspace when sizing the MoE cache. An explicit `QWEN4_MOE_CACHE_MIB` overrides automatic sizing.
+
+For a dedicated 16 GB T4, run `./scripts/qwen4-server.sh t4`. This preset keeps the first 26 layers' expert weights in host memory and the remaining expert weights on the GPU. It processes up to 4,096 tokens per microbatch to spread transfer costs across more tokens. It uses fixed placement, so the MoE cache and VRAM reserve environment variables apply only to the cached presets. Use `coding` when sharing VRAM.
+
+Rerun `SKIP_MODELS=1 ./scripts/setup.sh` after upgrading an existing build. The [prefetch patch](patches/llama.cpp-6606b17-qwen4-prefetch.patch) lets the T4 upload the next layer's experts on a second CUDA stream while computing the current layer. It stages whole projections for microbatches of at least 1,536 tokens. Smaller batches run faster with selective expert transfers on the tested T4. Set `LLAMA_QWEN4_PREFETCH=0` to disable prefetch.
+
+The `t4` preset uses `--load-mode none` to load host weights into CUDA host buffers, skips the background page-cache prewarm, and keeps the Engram table lazy. This trades additional startup time and resident RAM for faster uploads. For small batches, `GGML_OP_OFFLOAD_MIN_BATCH=192` keeps expert work on the CPU for the host layers.
+
 ### Modes
 
 ```bash
 ./scripts/qwen4-server.sh coding     # (default) 192K ctx, q4_0 KV, ub=256, auto MoE cache
+./scripts/qwen4-server.sh t4         # 192K ctx, q4_0 KV, ub=4096, dedicated Tesla T4
 ./scripts/qwen4-server.sh balanced   # 160K ctx, q4_0 KV, ub=256, larger auto MoE cache
 ./scripts/qwen4-server.sh long       # 262K ctx, q4_0 KV, ub=256, full context
 ./scripts/qwen4-server.sh fast       # 16K ctx,  q8_0 KV, ub=512, max speed (~40 t/s on GTX 1060)
