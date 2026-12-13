@@ -2,8 +2,9 @@
 # Qwen4-35B-A3B (Unsloth UD-IQ4_XS) on 6GB+ NVIDIA GPUs via patched llama-server.
 # Optimized for >128K coding-agent sessions with heavy prefix cache hits.
 #
-# usage: qwen4-server.sh [coding|balanced|long|fast|fit] [extra llama-server args...]
+# usage: qwen4-server.sh [coding|t4|balanced|long|fast|fit] [extra llama-server args...]
 #   coding   (default): 192K ctx, q4_0 KV, ub=256, auto MoE cache, DFlash2 Q4_K_M + ngram-mod (~5.7 GB VRAM on 6GB)
+#   t4:                 192K ctx, q4_0 KV, ub=4096, fixed expert placement for a dedicated 16 GB Tesla T4
 #   balanced:           160K ctx, q4_0 KV, ub=256, auto MoE cache, DFlash2 Q4_K_M + ngram-mod (~5.7 GB VRAM on 6GB)
 #   long:               262K ctx, q4_0 KV, ub=256, auto MoE cache, DFlash2 Q4_K_M + ngram-mod (~5.7 GB VRAM on 6GB)
 #   fast:                16K ctx, q8_0 KV, ub=512, auto MoE cache, DFlash2 Q4_K_M + ngram-mod (~5.2 GB VRAM on 6GB, ~40 t/s)
@@ -114,7 +115,7 @@ configure_cached_mode() {
     cache_mib=$(( free_mib - base_mib - reserve_mib ))
     (( cache_mib > 19500 )) && cache_mib=19500
   fi
-  EXTRA=(-ot "$OT_BASE" -c "$ctx" -ctk "$kv" -ctv "$kv" -ub "$ubatch" -b 512)
+  EXTRA=(--cpu-moe -ot "$OT_BASE" -c "$ctx" -ctk "$kv" -ctv "$kv" -ub "$ubatch" -b 512)
   if (( cache_mib >= 64 )); then
     EXTRA+=(--moe-cache-mib "$cache_mib" --moe-cache-cpu-share 0.99)
   fi
@@ -127,7 +128,6 @@ COMMON=(
   -m "$MODEL" --alias qwen4-35b-a3b
   -ngl all --fit off
   --load-mode auto --lazy-mode on
-  --cpu-moe
   -fa on -np 1 -t "$THREADS" --poll 0
   # Cap prompt-cache RAM at 2 GiB so ~25 fine-grained GDN+DFlash2 checkpoints (~81 MiB each)
   # stay hot for coding-agent cache hits without evicting the 20.5 GB Shard 1 from page cache.
@@ -140,14 +140,18 @@ COMMON=(
 # Cached modes take context length, KV type, microbatch size and base VRAM in MiB.
 case "$MODE" in
   coding)   configure_cached_mode 196608 q4_0 256 4220 "$@" ;;
+  t4)
+    # Keep later expert layers on the GPU and batch more tokens per transfer.
+    EXTRA=(--n-cpu-moe 26 -ot "$OT_BASE" -c 196608 -ctk q4_0 -ctv q4_0 -ub 4096 -b 4096)
+    ;;
   balanced) configure_cached_mode 163840 q4_0 256 3960 "$@" ;;
   long)     configure_cached_mode 262144 q4_0 256 4680 "$@" ;;
   fast)     configure_cached_mode 16384  q8_0 512 2850 "$@" ;;
   fit)
-    EXTRA=(-ot "${OT_BASE},ffn_.*_shexp=CPU" -c 16384 -ctk q8_0 -ctv q8_0 -ub 256 -b 512)
+    EXTRA=(--cpu-moe -ot "${OT_BASE},ffn_.*_shexp=CPU" -c 16384 -ctk q8_0 -ctv q8_0 -ub 256 -b 512)
     ;;
   *)
-    echo "usage: $0 [coding|balanced|long|fast|fit] [extra args]" >&2
+    echo "usage: $0 [coding|t4|balanced|long|fast|fit] [extra args]" >&2
     exit 1
     ;;
 esac
