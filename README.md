@@ -79,6 +79,10 @@ Turing's tensor cores use FP16 scratch space for quantized keys and values. The 
 
 For a dedicated 16 GB T4, run `./scripts/qwen4-server.sh t4`. This preset keeps the first 26 layers' expert weights in host memory and the remaining expert weights on the GPU. It processes up to 4,096 tokens per microbatch to spread transfer costs across more tokens. It uses fixed placement, so the MoE cache and VRAM reserve environment variables apply only to the cached presets. Use `coding` when sharing VRAM.
 
+Rerun `SKIP_MODELS=1 ./scripts/setup.sh` after upgrading an existing build. The [prefetch patch](patches/llama.cpp-6606b17-qwen4-prefetch.patch) lets the T4 upload the next layer's experts on a second CUDA stream while computing the current layer. It stages whole projections for batches of at least 512 tokens. Set `LLAMA_QWEN4_PREFETCH=0` to disable it.
+
+The `t4` preset uses `--load-mode none` to load host weights into CUDA host buffers, skips the background page-cache prewarm, and keeps the Engram table lazy. This trades additional startup time and resident RAM for faster uploads. For small batches, `GGML_OP_OFFLOAD_MIN_BATCH=192` keeps expert work on the CPU for the host layers.
+
 ### Modes
 
 ```bash

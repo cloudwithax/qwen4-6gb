@@ -12,7 +12,10 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-PATCH_FILE="$REPO_ROOT/patches/llama.cpp-6606b17-qwen4-dflash2-pascal.patch"
+PATCHES=(
+  "$REPO_ROOT/patches/llama.cpp-6606b17-qwen4-dflash2-pascal.patch"
+  "$REPO_ROOT/patches/llama.cpp-6606b17-qwen4-prefetch.patch"
+)
 LLAMA_COMMIT="6606b17"
 LLAMA_DIR="${LLAMA_DIR:-$HOME/llama.cpp}"
 MODEL_DIR="${MODEL_DIR:-$HOME/models/Qwen4-35B-A3B}"
@@ -46,15 +49,17 @@ if [[ "${SKIP_BUILD:-0}" != "1" ]]; then
 
   git -C "$LLAMA_DIR" checkout "$LLAMA_COMMIT"
 
-  if git -C "$LLAMA_DIR" apply --check "$PATCH_FILE" 2>/dev/null; then
-    echo "==> Applying patch: $(basename "$PATCH_FILE")"
-    git -C "$LLAMA_DIR" apply "$PATCH_FILE"
-  elif git -C "$LLAMA_DIR" apply --reverse --check "$PATCH_FILE" 2>/dev/null; then
-    echo "==> Patch already applied"
-  else
-    echo "ERROR: Patch failed to apply cleanly to $LLAMA_DIR (expected clean checkout of $LLAMA_COMMIT)" >&2
-    exit 1
-  fi
+  for patch_file in "${PATCHES[@]}"; do
+    if git -C "$LLAMA_DIR" apply --check "$patch_file" 2>/dev/null; then
+      echo "==> Applying patch: $(basename "$patch_file")"
+      git -C "$LLAMA_DIR" apply "$patch_file"
+    elif git -C "$LLAMA_DIR" apply --reverse --check "$patch_file" 2>/dev/null; then
+      echo "==> Patch already applied: $(basename "$patch_file")"
+    else
+      echo "ERROR: Cannot apply $patch_file to $LLAMA_DIR at $LLAMA_COMMIT" >&2
+      exit 1
+    fi
+  done
 
   echo "==> Building llama-server, llama-quantize, llama-bench (CMAKE_CUDA_ARCHITECTURES=$CUDA_ARCH)"
   cmake -S "$LLAMA_DIR" -B "$LLAMA_DIR/build" \

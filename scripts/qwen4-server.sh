@@ -16,7 +16,8 @@
 #   QWEN4_THREADS           CPU threads (default: physical core count, ideal for CPU MoE GEMV)
 #   QWEN4_MOE_CACHE_MIB     override auto-sized GPU MoE expert cache in MiB (0 disables)
 #   QWEN4_VRAM_RESERVE_MIB  VRAM safety headroom to leave free for desktop/OS (default: 300)
-#   QWEN4_PREWARM           1 (default) sequentially prewarms Shard 1 into page cache if >=22 GiB RAM free; 0 disables
+#   QWEN4_PREWARM           sequentially prewarm Shard 1 if >=22 GiB RAM free (default: 0 in t4, 1 otherwise)
+#   LLAMA_QWEN4_PREFETCH    1 in t4 mode to upload expert weights ahead of compute; 0 disables
 #   LLAMA_QWEN4_DRAFT_VOCAB 32768 (default in patched binary; 0 disables zero-VRAM 32K draft lm_head)
 # OpenAI-compatible endpoint: http://127.0.0.1:8080/v1
 set -euo pipefail
@@ -38,6 +39,16 @@ detect_physical_cores() {
   echo "$cores"
 }
 THREADS=${QWEN4_THREADS:-$(detect_physical_cores)}
+
+LOAD_MODE=auto
+if [[ "$MODE" == t4 ]]; then
+  # Load CPU experts into CUDA host buffers so uploads can overlap computation.
+  LOAD_MODE=none
+  QWEN4_PREWARM=${QWEN4_PREWARM:-0}
+  export LLAMA_QWEN4_PREFETCH=${LLAMA_QWEN4_PREFETCH:-1}
+  # Short prompts finish sooner on the CPU than transferring experts over PCIe.
+  export GGML_OP_OFFLOAD_MIN_BATCH=${GGML_OP_OFFLOAD_MIN_BATCH:-192}
+fi
 
 # Background sequential page-cache prewarm for Shard 1 (~20.5 GB) so mmap avoids cold random page faults.
 # Leaves Shard 2 (11.5 GB Engram/PLE table) lazy-read from NVMe.
@@ -127,7 +138,7 @@ OT_BASE='per_layer_token_embd=CPU,token_embd\.weight=CPU'
 COMMON=(
   -m "$MODEL" --alias qwen4-35b-a3b
   -ngl all --fit off
-  --load-mode auto --lazy-mode on
+  --load-mode "$LOAD_MODE" --lazy-mode on
   -fa on -np 1 -t "$THREADS" --poll 0
   # Cap prompt-cache RAM at 2 GiB so ~25 fine-grained GDN+DFlash2 checkpoints (~81 MiB each)
   # stay hot for coding-agent cache hits without evicting the 20.5 GB Shard 1 from page cache.
